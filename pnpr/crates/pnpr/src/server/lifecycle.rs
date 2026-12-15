@@ -1,6 +1,13 @@
+mod archive_temps;
 mod cache_claim;
 
-use self::cache_claim::claim_ephemeral_cache_dir;
+use self::{
+    archive_temps::{
+        spawn_periodic_archive_temp_sweep,
+        sweep_abandoned_archive_temps,
+    },
+    cache_claim::claim_ephemeral_cache_dir,
+};
 use std::{
     future::IntoFuture,
     net::SocketAddr,
@@ -105,76 +112,6 @@ async fn sweep_abandoned_uploads(config: &Config) -> pnpr_error::Result<()> {
             .await?;
         if swept > 0 {
             tracing::info!(swept, namespace, "reclaimed abandoned blob uploads");
-        }
-    }
-    Ok(())
-}
-
-/// Remove the archive staging files a process left behind when it stopped
-/// between writing an archive and storing it, in every hosted namespace.
-/// [`spawn_periodic_archive_temp_sweep`] repeats it while the server runs.
-async fn sweep_abandoned_archive_temps(config: &Config) -> pnpr_error::Result<()> {
-    let bases = pnpr_storage::archive_temp_bases(
-        &config.storage,
-        &hosted_archive_namespaces(&config.routing),
-    );
-    let max_age = crate::cache_maintenance::archive_staging_max_age(config);
-    sweep_archive_temp_bases(&bases, max_age).await
-}
-
-/// Sweep abandoned archive staging files periodically, in the hosted
-/// namespaces of the graph the server serves at each pass.
-fn spawn_periodic_archive_temp_sweep(inner: &Arc<super::AppInner>) {
-    let max_age = crate::cache_maintenance::archive_staging_max_age(&inner.config);
-    let period =
-        max_age.clamp(std::time::Duration::from_secs(30), std::time::Duration::from_mins(5));
-    let inner = Arc::downgrade(inner);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(period);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            let Some(inner) = inner.upgrade() else { break };
-            if let Err(err) = sweep_current_archive_temps(&inner).await {
-                tracing::warn!(error = %err, "sweeping abandoned archive staging files failed");
-            }
-        }
-    });
-}
-
-/// One periodic pass of [`spawn_periodic_archive_temp_sweep`].
-async fn sweep_current_archive_temps(inner: &super::AppInner) -> pnpr_error::Result<()> {
-    let routing = inner.current_routing();
-    let namespaces = hosted_archive_namespaces(&routing);
-    let bases = pnpr_storage::archive_temp_bases(&inner.config.storage, &namespaces);
-    let max_age = crate::cache_maintenance::archive_staging_max_age(&inner.config);
-    sweep_archive_temp_bases(&bases, max_age).await
-}
-
-fn hosted_archive_namespaces(routing: &RoutingConfig) -> Vec<(String, Ecosystem)> {
-    let mut namespaces: Vec<(String, Ecosystem)> = routing.hosted
-        .iter()
-        .filter_map(|(name, hosted)| {
-            Some((hosted.namespace.clone(), routing.registries.ecosystem(name)?))
-        })
-        .collect();
-    namespaces.sort_unstable();
-    namespaces.dedup();
-    namespaces
-}
-
-async fn sweep_archive_temp_bases(
-    bases: &[std::path::PathBuf],
-    max_age: std::time::Duration,
-) -> pnpr_error::Result<()> {
-    for base in bases {
-        let swept = pnpr_storage::sweep_stale_temps(base, max_age).await?;
-        if swept.files > 0 {
-            tracing::info!(
-                swept = swept.files,
-                bytes = swept.bytes,
-                "removed abandoned archive staging files",
-            );
         }
     }
     Ok(())
@@ -324,7 +261,7 @@ enum StartupGraph {
 
 /// Bind to `config.http.listen` and serve until shutdown.
 pub async fn serve(config: Config) -> pnpr_error::Result<()> {
-    start_server(config, None, std::convert::identity).await
+    bind_and_start_server(config).await
 }
 
 /// The registry graph `inner` serves at each call: the routing a periodic
@@ -462,34 +399,50 @@ pub async fn serve_listener_with(
     listener: TcpListener,
     wrap: impl FnOnce(Router) -> Router,
 ) -> pnpr_error::Result<()> {
-    start_server(config, Some(listener), wrap).await
+    start_server(config, listener, wrap).await
+}
+
+async fn bind_and_start_server(mut config: Config) -> pnpr_error::Result<()> {
+    crate::config_validation::validate_serving_startup_config(&mut config)?;
+    let metrics_addr = config.http.metrics.as_ref().and_then(|metrics| metrics.listen);
+    if config.http.listen.port() == 0 {
+        // Reserve a fixed metrics port before the OS chooses the main port.
+        let reserved_metrics =
+            bind_metrics_socket(metrics_addr.filter(|addr| addr.port() != 0)).await?;
+        let listener = TcpListener::bind(config.http.listen).await?;
+        config.http.listen = listener.local_addr()?;
+        let (state, app) = Box::pin(startup_router(config)).await?;
+        let metrics = metrics_listener(state.clone(), reserved_metrics, metrics_addr).await?;
+        return serve_started(state, app, listener, metrics).await;
+    }
+    let listen = config.http.listen;
+    let (state, app) = Box::pin(startup_router(config)).await?;
+    let listener = TcpListener::bind(listen).await?;
+    let metrics = metrics_listener(state.clone(), None, metrics_addr).await?;
+    serve_started(state, app, listener, metrics).await
 }
 
 async fn start_server(
     mut config: Config,
-    listener: Option<TcpListener>,
+    listener: TcpListener,
     wrap: impl FnOnce(Router) -> Router,
 ) -> pnpr_error::Result<()> {
     crate::config_validation::validate_serving_startup_config(&mut config)?;
     let metrics_addr = config.http.metrics.as_ref().and_then(|metrics| metrics.listen);
-    // Reserve a fixed metrics port before the OS chooses the main port.
-    let (listener, reserved_metrics) = match listener {
-        None if config.http.listen.port() == 0 => {
-            let metrics = bind_metrics_socket(metrics_addr.filter(|addr| addr.port() != 0)).await?;
-            (Some(TcpListener::bind(config.http.listen).await?), metrics)
-        }
-        listener => (listener, None),
-    };
-    if let Some(listener) = &listener {
-        config.http.listen = listener.local_addr()?;
-    }
-    let listen = config.http.listen;
+    config.http.listen = listener.local_addr()?;
     let (state, app) = Box::pin(startup_router(config)).await?;
-    let listener = match listener {
-        Some(listener) => listener,
-        None => TcpListener::bind(listen).await?,
-    };
-    let metrics = metrics_listener(state.clone(), reserved_metrics, metrics_addr).await?;
+    let metrics = metrics_listener(state.clone(), None, metrics_addr).await?;
+    serve_started(state, wrap(app), listener, metrics).await
+}
+
+/// Start the background maintenance of `state`, then serve `app` until
+/// shutdown.
+async fn serve_started(
+    state: AppState,
+    app: Router,
+    listener: TcpListener,
+    metrics: Option<MetricsListener>,
+) -> pnpr_error::Result<()> {
     let inner = &state.inner;
     let _cache_eviction = crate::cache_maintenance::spawn_periodic_cache_eviction(
         &inner.config,
@@ -498,7 +451,7 @@ async fn start_server(
     if inner.config.features.registry.enabled {
         spawn_periodic_archive_temp_sweep(inner);
     }
-    let app = wrap(app);
+    let listen = inner.config.http.listen;
     tracing::info!(target: "pnpr::startup", event = "listening", %listen, "pnpr listening");
     serve_until_shutdown_with(state, listener, app, metrics, shutdown_signal()).await
 }

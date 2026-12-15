@@ -77,7 +77,7 @@ impl SegmentPattern {
     pub(super) fn parse(segment: &str, literal_case: LiteralCase) -> Self {
         let chars: Vec<char> = segment.chars().collect();
         let mut parser = Parser { chars: &chars, pos: 0, nesting: 0, literal_case };
-        let nodes = parser.parse_sequence(false);
+        let nodes = parser.parse_sequence(&[]);
         let has_extglob = nodes
             .iter()
             .any(|node| matches!(node, Node::Extglob(..)));
@@ -118,6 +118,9 @@ impl SegmentPattern {
     }
 }
 
+/// The chars that end one alternative of an extglob.
+const EXTGLOB_DELIMITERS: [char; 2] = ['|', ')'];
+
 struct Parser<'a> {
     chars: &'a [char],
     pos: usize,
@@ -127,11 +130,11 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    /// Parses until the end, or inside an extglob until an unconsumed `|` or `)`.
-    fn parse_sequence(&mut self, in_extglob: bool) -> Vec<Node> {
+    /// Parses until the end or an unconsumed char of `delimiters`.
+    fn parse_sequence(&mut self, delimiters: &[char]) -> Vec<Node> {
         let mut nodes = Vec::new();
         while let Some(&current) = self.chars.get(self.pos) {
-            if in_extglob && (current == '|' || current == ')') {
+            if delimiters.contains(&current) {
                 break;
             }
             let node = self.parse_node(current);
@@ -194,7 +197,7 @@ impl Parser<'_> {
     fn parse_alternatives(&mut self) -> Option<Vec<Vec<Node>>> {
         let mut alternatives = Vec::new();
         loop {
-            alternatives.push(self.parse_sequence(true));
+            alternatives.push(self.parse_sequence(&EXTGLOB_DELIMITERS));
             match self.chars.get(self.pos)? {
                 '|' => self.pos += 1,
                 ')' => {

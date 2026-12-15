@@ -3,13 +3,13 @@ use super::{
     StartupGraph,
     Storage,
     adopt_startup_graph,
+    archive_temps::sweep_current_archive_temps,
     current_routing_of,
     load_startup_auth,
     load_stored_graph,
     spawn_periodic_archive_temp_sweep,
     state_and_router,
     sweep_abandoned_archive_temps,
-    sweep_current_archive_temps,
 };
 use object_store::memory::InMemory;
 use pnpr_auth::TokenBackend;

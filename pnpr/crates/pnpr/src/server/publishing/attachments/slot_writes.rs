@@ -272,7 +272,7 @@ fn encode_stored_tar(
     let tgz = std::io::BufReader::new(std::fs::File::open(tgz_path)?);
     let tar = flate2::read::MultiGzDecoder::new(tgz);
     let out = std::io::BufWriter::new(std::fs::File::create(tar_path)?);
-    super::super::super::tar_variants::encode_tar(tar, out, None)?
+    super::super::super::tar_variants::encode_tar(tar, out)?
         .into_inner()
         .map_err(std::io::IntoInnerError::into_error)?
         .sync_all()?;
